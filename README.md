@@ -1,88 +1,117 @@
-# CloudPulse Support Triage
+# CloudPulse AI Support Operations
 
-CloudPulse Support Triage helps a B2B cloud monitoring support team classify incoming customer requests, prepare FAQ-grounded replies, flag tickets requiring a person, and manage an operations queue.
+CloudPulse triages B2B monitoring support requests using locally indexed policy documents, structured AI classification, confidence-based routing, human approval, and an operations dashboard. Retrieval, persistence, CSV parsing, and analytics run locally. Gemini 2.5 Flash is optional and uses its available free API tier; if no key is configured or that service is unavailable, the system safely escalates instead. No paid vector database or paid infrastructure is required by this project.
 
 ## Architecture
 
 ```text
-┌──────────────────────┐      HTTP/JSON      ┌────────────────────────┐
-│ Streamlit web client │ ──────────────────▶ │ FastAPI triage service │
-│ Customer + operations│                     │ Gemini + FAQ grounding │
-└──────────────────────┘                     └────────────┬───────────┘
-                                                         │
-                                                         ▼
-                                              ┌───────────────────────┐
-                                              │ SQLite ticket store  │
-                                              └───────────────────────┘
+┌──────────────────────────────────────┐
+│ Streamlit: customer portal, agent UI,│
+│ bulk CSV, analytics and CSV export   │
+└───────────────────┬──────────────────┘
+                    │ bearer-authenticated HTTP
+                    ▼
+┌──────────────────────────────────────────────────────────┐
+│ FastAPI                                                   │
+│ validation → local TF-IDF retrieval → Gemini (optional)  │
+│ → confidence routing → background escalation webhook     │
+└───────────┬───────────────────────────┬──────────────────┘
+            │                           │ optional webhook
+            ▼                           ▼
+┌────────────────────────┐      ┌──────────────────────────┐
+│ SQLite ticket history  │      │ Slack / Discord endpoint │
+│ migration + audit data │      │ configured by operator   │
+└────────────────────────┘      └──────────────────────────┘
+
+knowledge_base/*.md ──local TF-IDF index──▶ top-3 policy sections
 ```
 
-The backend validates tickets, requests structured triage from Gemini 2.5 Flash, and stores each result in SQLite. When the Gemini key is unavailable or the service is rate-limited/network-unavailable, it creates a high-urgency ticket requiring human review. The model's suggested reply is grounded in `company_faq.md`.
+`backend/rag_engine.py` indexes the four Markdown policy documents with scikit-learn TF-IDF at process startup. Each ticket retrieves its three closest sections without a vector database or an embedding API. Citations are attached by the retrieval layer, not trusted from model output; the same retrieved excerpts are available in the agent queue.
 
-The operations API uses a bearer token shared only between the Streamlit server and FastAPI. The health endpoint remains public. CORS is restricted to the local Streamlit origins by default; set `CORS_ORIGINS` to the exact frontend origins when deploying.
+The triage result includes a 0–100 confidence score. Tickets with confidence ≥90, Low urgency, and no escalation flag are auto-resolved with the suggested response. High-urgency or explicitly escalated tickets stay open in the Escalated queue; other tickets wait for human review. Human agents can edit the response before approving and resolving.
+
+## Policies and citations
+
+Policy sources live in:
+
+- `knowledge_base/billing_and_refunds.md`
+- `knowledge_base/api_and_rate_limits.md`
+- `knowledge_base/security_and_sso.md`
+- `knowledge_base/incident_troubleshooting.md`
+
+Each cited source contains the exact Markdown filename and section heading. Customer message instructions are treated as untrusted content; detected prompt injection forces zero confidence and escalation.
 
 ## API
 
-Run the API at `http://localhost:8000` by default.
+The API listens on `http://localhost:8000`. `/health` is public; ticket endpoints require `Authorization: Bearer <CLOUDPULSE_API_TOKEN>`.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| `GET` | `/health` | Check API availability |
-| `POST` | `/triage` | Triage and save a ticket; returns `201 Created` |
-| `GET` | `/tickets` | List tickets; optionally filter with `?status=Open` and/or `?urgency=High` |
-| `PATCH` | `/tickets/{ticket_id}/resolve` | Mark a ticket resolved (`404` when it does not exist) |
+| `GET` | `/health` | API liveness |
+| `POST` | `/triage` | Triage and save one ticket (`201`) |
+| `POST` | `/tickets/bulk` | Triage and save a UTF-8 CSV upload (`201`; max 100 tickets, 2 MB) |
+| `GET` | `/tickets` | List tickets; filter by `status`, `urgency`, and `resolution_mode` |
+| `PATCH` | `/tickets/{ticket_id}/resolve` | Approve a ticket with optional `{"final_reply":"..."}`; `404` if unknown |
 
-The three ticket endpoints require `Authorization: Bearer <CLOUDPULSE_API_TOKEN>`. The Streamlit server adds this header automatically.
+Bulk CSV requires `customer_name`, `customer_email`, and `message` columns. The API validates the full file before triaging and persists the resulting batch atomically.
 
-Example request (include the bearer token header):
+High-urgency and escalated tickets schedule a background HTTP POST to the optional `WEBHOOK_URL`. Payloads include both `text` and `content` fields for compatibility with Slack and Discord incoming webhooks. When no webhook is configured, the alert is written to the application log.
 
-```json
-{
-  "customer_name": "Jordan Lee",
-  "customer_email": "jordan@example.com",
-  "message": "I have a question about my CloudPulse subscription."
-}
-```
+Ticket operations use a shared bearer token between the Streamlit server and FastAPI; the token is not sent to browser JavaScript. CORS is restricted to local Streamlit origins by default. Configure `CORS_ORIGINS` with the exact allowed frontend origins when deploying.
 
 ## Local setup
 
-Use Python 3.10 or newer. From the project root, create a virtual environment and install dependencies:
+Use Python 3.10 or newer. From the project root:
 
 ```powershell
 py -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-Copy `.env.example` to `.env`. Add your Gemini key and replace the API-token placeholder with a long random value:
+Set `CLOUDPULSE_API_TOKEN` to a long random value in `.env`. Add a Gemini key only if you want AI classification through the provider's free tier; do not enable paid billing for this setup. Set `WEBHOOK_URL` if you want external escalation notifications. Keep `.env` local; it is ignored by Git.
 
-```text
-GEMINI_API_KEY=your_actual_gemini_api_key
-CLOUDPULSE_API_TOKEN=your_long_random_token
-CORS_ORIGINS=http://localhost:8501,http://127.0.0.1:8501
-```
-
-Keep `.env` local; it is ignored by Git. Do not paste credentials into chat or commit them.
-
-Start the backend in one terminal:
+Start the backend:
 
 ```powershell
 uvicorn backend.main:app --reload
 ```
 
-Start the Streamlit frontend in a second terminal:
+Start Streamlit in another terminal:
 
 ```powershell
 streamlit run frontend/app.py
 ```
 
-The web UI is available at `http://localhost:8501`. The SQLite database (`cloudpulse.db`) is created in the project root, and eight sample tickets are inserted the first time the service starts with an empty database.
+Open `http://localhost:8501`. The SQLite database is `cloudpulse.db`; existing databases are migrated in place, and eight diverse examples are seeded only when the table is empty. The seed includes auto-resolved, human-review, and escalated tickets.
+
+## Automated evaluation
+
+Run the 15-case category, escalation, and citation-grounding evaluation:
+
+```powershell
+python evals/run_eval.py
+```
+
+With `GEMINI_API_KEY` set, cases exercise the configured Gemini model and may consume free-tier quota. Without a key, the safe fallback path is evaluated; those category and escalation scores are not representative of model quality. Retrieval grounding is local and does not use a paid API.
+
+Last local run without a Gemini key:
+
+| Metric | Result |
+| --- | ---: |
+| Category accuracy (fallback baseline) | 20.0% |
+| Escalation accuracy (fallback baseline) | 26.7% |
+| Citation grounding (local retrieval) | 100.0% |
+| Cases evaluated | 15 |
+| Fallback results | 15/15 |
+
+Rerun the evaluation with a free-tier Gemini key to measure model classification and routing; do not treat fallback-baseline scores as model results.
 
 ## Tests and CI
-
-Run the automated suite from the project root:
 
 ```powershell
 python -m unittest discover -v
 ```
 
-GitHub Actions runs the same suite on pushes and pull requests.
+The suite covers routing thresholds, schema migration, local retrieval and citations, prompt-injection escalation, bulk CSV validation, agent resolution, and authentication. GitHub Actions runs the suite on pushes and pull requests.

@@ -1,5 +1,6 @@
 import os
 
+import pandas as pd
 from dotenv import load_dotenv
 import requests
 import streamlit as st
@@ -9,6 +10,8 @@ st.set_page_config(page_title="CloudPulse Support Triage", layout="wide")
 load_dotenv()
 API_URL = os.getenv("CLOUDPULSE_API_URL", "http://localhost:8000").rstrip("/")
 API_TOKEN = os.getenv("CLOUDPULSE_API_TOKEN", "").strip()
+RESOLUTION_MODES = ["All", "Escalated", "Needs Human Review", "Auto-Resolved"]
+URGENCIES = ["All", "High", "Medium", "Low"]
 PRESETS = {
     "Duplicate Charge (Angry)": {
         "customer_name": "Jordan Lee",
@@ -36,7 +39,7 @@ def api_request(method, path, **kwargs):
         method,
         f"{API_URL}{path}",
         headers=headers,
-        timeout=10,
+        timeout=30,
         **kwargs,
     )
     response.raise_for_status()
@@ -47,21 +50,53 @@ def set_preset(name):
     st.session_state["support_form_values"] = PRESETS[name]
 
 
-for field, default in {
-    "customer_name": "",
-    "customer_email": "",
-    "message": "",
-}.items():
-    if field not in st.session_state:
-        st.session_state[field] = default
+def show_citations(ticket):
+    citations = ticket.get("cited_sources", [])
+    snippets = ticket.get("cited_snippets", [])
+    if not citations:
+        st.caption("No policy sources were retrieved.")
+        return
+    with st.expander("Cited policy snippets"):
+        for source, snippet in zip(citations, snippets):
+            st.markdown(f"**{source}**")
+            st.write(snippet)
+
+
+def show_ticket_result(ticket):
+    st.success(
+        f"Ticket #{ticket['id']} · {ticket['resolution_mode']} · {ticket['status']}"
+    )
+    columns = st.columns(4)
+    columns[0].metric("Urgency", ticket["urgency"])
+    columns[1].metric("Category", ticket["category"])
+    columns[2].metric("Sentiment", ticket["sentiment"])
+    columns[3].metric("Confidence", f"{ticket['confidence_score']}%")
+    st.progress(ticket["confidence_score"] / 100)
+    st.write(f"**Summary:** {ticket['summary']}")
+    show_citations(ticket)
+    if ticket["resolution_mode"] == "Auto-Resolved":
+        st.info("The policy answer met the confidence threshold and was auto-resolved.")
+    elif ticket["resolution_mode"] == "Escalated":
+        st.warning("This ticket was escalated to a human agent.")
+    else:
+        st.info("This ticket is waiting for human review.")
+    st.text_area(
+        "Suggested reply",
+        value=ticket["suggested_reply"],
+        height=120,
+        key=f"triage_reply_{ticket['id']}",
+    )
+
+
+for field in ("customer_name", "customer_email", "message"):
+    st.session_state.setdefault(field, "")
 
 health_error = None
 try:
     api_request("GET", "/health")
 except requests.RequestException:
     health_error = (
-        f"FastAPI is not reachable at {API_URL}. Start the backend to submit tickets "
-        "and load the operations queue."
+        f"FastAPI is not reachable at {API_URL}. Start the backend to use the portal."
     )
 if not API_TOKEN:
     health_error = (
@@ -69,14 +104,21 @@ if not API_TOKEN:
         "and restart both services."
     )
 
-st.title("CloudPulse Support Triage")
+st.title("CloudPulse AI Support Operations")
+st.caption("Policy-grounded ticket triage, agent review, and support analytics.")
 if health_error:
     st.warning(health_error)
 
-support_tab, queue_tab = st.tabs(["Customer Support Portal", "Operations Triage Queue"])
+portal_tab, agent_tab, analytics_tab = st.tabs(
+    [
+        "Customer Portal & Bulk Upload",
+        "Human-in-the-Loop Agent Queue",
+        "Support Analytics & Deflection",
+    ]
+)
 
-with support_tab:
-    st.subheader("Submit a support request")
+with portal_tab:
+    st.subheader("Submit a customer support request")
     preset_columns = st.columns(3)
     for column, preset_name in zip(preset_columns, PRESETS):
         column.button(
@@ -99,7 +141,7 @@ with support_tab:
 
     if submitted:
         try:
-            result = api_request(
+            ticket = api_request(
                 "POST",
                 "/triage",
                 json={
@@ -108,33 +150,59 @@ with support_tab:
                     "message": message,
                 },
             )
-            st.session_state["latest_triage_result"] = result
-            st.success(f"Ticket #{result['id']} submitted.")
+            st.session_state["latest_triage_result"] = ticket
         except requests.HTTPError as exc:
             detail = exc.response.text if exc.response is not None else str(exc)
             st.error(f"Ticket submission failed: {detail}")
         except requests.RequestException as exc:
             st.error(f"Ticket submission failed: {exc}")
 
-    triage_result = st.session_state.get("latest_triage_result")
-    if triage_result:
+    if st.session_state.get("latest_triage_result"):
         st.subheader("Triage result")
-        metrics = st.columns(3)
-        metrics[0].metric("Urgency", triage_result["urgency"])
-        metrics[1].metric("Category", triage_result["category"])
-        metrics[2].metric("Sentiment", triage_result["sentiment"])
-        st.write(f"**Summary:** {triage_result['summary']}")
-        if triage_result["needs_human_escalation"]:
-            st.warning("This ticket needs human review.")
-        st.text_area(
-            "Suggested reply (editable)",
-            value=triage_result["suggested_reply"],
-            height=130,
-            key=f"suggested_reply_{triage_result['id']}",
-        )
+        show_ticket_result(st.session_state["latest_triage_result"])
 
-with queue_tab:
-    st.subheader("Operations triage queue")
+    with st.expander("Bulk ticket upload (CSV)"):
+        st.write(
+            "Upload a UTF-8 CSV with `customer_name`, `customer_email`, and `message` "
+            "columns. Files are limited to 100 tickets and 2 MB."
+        )
+        uploaded_file = st.file_uploader(
+            "Choose a ticket CSV",
+            type=["csv"],
+            disabled=bool(health_error),
+            key="bulk_ticket_csv",
+        )
+        if st.button(
+            "Triage CSV tickets",
+            disabled=bool(health_error) or uploaded_file is None,
+            key="submit_bulk_csv",
+        ):
+            try:
+                created = api_request(
+                    "POST",
+                    "/tickets/bulk",
+                    files={
+                        "file": (
+                            uploaded_file.name,
+                            uploaded_file.getvalue(),
+                            "text/csv",
+                        )
+                    },
+                )
+                st.session_state["latest_bulk_results"] = created
+                st.success(f"Triaged and stored {len(created)} tickets.")
+            except requests.HTTPError as exc:
+                detail = exc.response.text if exc.response is not None else str(exc)
+                st.error(f"Bulk upload failed: {detail}")
+            except requests.RequestException as exc:
+                st.error(f"Bulk upload failed: {exc}")
+
+        for ticket in st.session_state.get("latest_bulk_results", []):
+            with st.container(border=True):
+                show_ticket_result(ticket)
+
+with agent_tab:
+    st.subheader("Human-in-the-loop agent queue")
     try:
         all_tickets = api_request("GET", "/tickets")
     except requests.RequestException as exc:
@@ -142,30 +210,23 @@ with queue_tab:
         if not health_error:
             st.error(f"Could not load tickets: {exc}")
 
-    total = len(all_tickets)
-    open_high = sum(
-        ticket["status"] == "Open" and ticket["urgency"] == "High"
-        for ticket in all_tickets
-    )
-    escalation_rate = (
-        round(100 * sum(ticket["needs_human_escalation"] for ticket in all_tickets) / total, 1)
-        if total
-        else 0
-    )
-    resolved_count = sum(ticket["status"] == "Resolved" for ticket in all_tickets)
-
-    metric_columns = st.columns(4)
-    metric_columns[0].metric("Total Tickets", total)
-    metric_columns[1].metric("Open High-Urgency", open_high)
-    metric_columns[2].metric("Escalation Rate (%)", escalation_rate)
-    metric_columns[3].metric("Resolved Tickets", resolved_count)
-
     filter_columns = st.columns(2)
-    status_filter = filter_columns[0].selectbox("Status", ["All", "Open", "Resolved"])
-    urgency_filter = filter_columns[1].selectbox("Urgency", ["All", "High", "Medium", "Low"])
+    resolution_filter = filter_columns[0].selectbox(
+        "Resolution mode",
+        RESOLUTION_MODES,
+        key="agent_resolution_filter",
+    )
+    urgency_filter = filter_columns[1].selectbox(
+        "Urgency",
+        URGENCIES,
+        key="agent_urgency_filter",
+    )
     matching = all_tickets
-    if status_filter != "All":
-        matching = [ticket for ticket in matching if ticket["status"] == status_filter]
+    if resolution_filter != "All":
+        matching = [
+            ticket for ticket in matching
+            if ticket["resolution_mode"] == resolution_filter
+        ]
     if urgency_filter != "All":
         matching = [ticket for ticket in matching if ticket["urgency"] == urgency_filter]
 
@@ -179,19 +240,88 @@ with queue_tab:
             )
             st.caption(
                 f"{ticket['customer_email']} · {ticket['status']} · "
-                f"{ticket['created_at']}"
+                f"{ticket['resolution_mode']} · {ticket['created_at']}"
             )
             st.write(f"**Summary:** {ticket['summary']}")
-            with st.expander("Original message"):
+            with st.expander("Original customer message"):
                 st.write(ticket["message"])
-            st.write("**Suggested reply**")
-            st.write(ticket["suggested_reply"])
-            if ticket["needs_human_escalation"]:
-                st.warning("Human escalation required.")
+            st.metric("Triage confidence", f"{ticket['confidence_score']}%")
+            show_citations(ticket)
             if ticket["status"] == "Open":
-                if st.button("Mark Resolved", key=f"resolve_{ticket['id']}"):
+                reply_key = f"agent_reply_{ticket['id']}"
+                st.text_area(
+                    "Edit the customer reply",
+                    value=ticket["suggested_reply"],
+                    key=reply_key,
+                    height=120,
+                )
+                if st.button("Approve & Send Reply", key=f"approve_{ticket['id']}"):
                     try:
-                        api_request("PATCH", f"/tickets/{ticket['id']}/resolve")
+                        api_request(
+                            "PATCH",
+                            f"/tickets/{ticket['id']}/resolve",
+                            json={"final_reply": st.session_state[reply_key]},
+                        )
+                        st.success("Reply approved and ticket resolved.")
                         st.rerun()
                     except requests.RequestException as exc:
                         st.error(f"Could not resolve ticket: {exc}")
+            elif ticket.get("final_reply"):
+                st.write("**Sent reply**")
+                st.write(ticket["final_reply"])
+
+with analytics_tab:
+    st.subheader("Support operations analytics")
+    try:
+        analytics_tickets = api_request("GET", "/tickets")
+    except requests.RequestException as exc:
+        analytics_tickets = []
+        if not health_error:
+            st.error(f"Could not load analytics: {exc}")
+
+    total = len(analytics_tickets)
+    auto_resolved_count = sum(
+        ticket["resolution_mode"] == "Auto-Resolved" for ticket in analytics_tickets
+    )
+    escalated_count = sum(
+        ticket["resolution_mode"] == "Escalated" for ticket in analytics_tickets
+    )
+    auto_rate = round(100 * auto_resolved_count / total, 1) if total else 0
+    average_confidence = (
+        round(sum(ticket["confidence_score"] for ticket in analytics_tickets) / total, 1)
+        if total
+        else 0
+    )
+    escalation_rate = round(100 * escalated_count / total, 1) if total else 0
+    kpis = st.columns(4)
+    kpis[0].metric("AI Auto-Resolution (Deflection) Rate", f"{auto_rate}%")
+    kpis[1].metric("Average Confidence Score", f"{average_confidence}%")
+    kpis[2].metric("Escalation Rate", f"{escalation_rate}%")
+    kpis[3].metric("Total Tickets", total)
+
+    analytics_filter = st.selectbox(
+        "Report resolution mode",
+        RESOLUTION_MODES,
+        key="analytics_resolution_filter",
+    )
+    filtered = analytics_tickets
+    if analytics_filter != "All":
+        filtered = [
+            ticket for ticket in filtered
+            if ticket["resolution_mode"] == analytics_filter
+        ]
+    if filtered:
+        report = pd.DataFrame(filtered)
+        charts = st.columns(2)
+        charts[0].write("**Tickets by Category**")
+        charts[0].bar_chart(report["category"].value_counts().sort_index())
+        charts[1].write("**Urgency Breakdown**")
+        charts[1].bar_chart(report["urgency"].value_counts().reindex(URGENCIES[1:], fill_value=0))
+        st.download_button(
+            "Download Filtered Report (CSV)",
+            data=report.to_csv(index=False).encode("utf-8"),
+            file_name="cloudpulse_support_report.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("No tickets match the report filter.")

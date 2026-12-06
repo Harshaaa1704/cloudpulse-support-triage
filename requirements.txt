@@ -6,3 +6,5 @@ pydantic
 python-dotenv
 requests
 pandas
+scikit-learn
+python-multipart

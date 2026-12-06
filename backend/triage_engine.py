@@ -5,7 +5,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
-import httpx
+import httpx2
 from pydantic import ValidationError
 
 from backend.schemas import TicketCreate, TriageResult
@@ -69,7 +69,7 @@ Message:
         raise ValueError("Gemini returned no structured triage result.")
     except (
         errors.APIError,
-        httpx.RequestError,
+        httpx2.RequestError,
         TimeoutError,
         ConnectionError,
         ValidationError,

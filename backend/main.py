@@ -5,7 +5,6 @@ from typing import Literal, Optional
 from fastapi import FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from google.genai.errors import APIError
-import httpx
 
 from backend import database, triage_engine
 from backend.schemas import TicketCreate, TicketResponse
@@ -42,7 +41,7 @@ def triage(ticket: TicketCreate) -> TicketResponse:
             ticket.message,
             result,
         )
-    except (APIError, httpx.RequestError, sqlite3.Error, ValueError) as exc:
+    except (APIError, sqlite3.Error, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to triage or save the ticket. Please try again.",

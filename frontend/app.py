@@ -1,11 +1,14 @@
 import os
 
+from dotenv import load_dotenv
 import requests
 import streamlit as st
 
 st.set_page_config(page_title="CloudPulse Support Triage", layout="wide")
 
+load_dotenv()
 API_URL = os.getenv("CLOUDPULSE_API_URL", "http://localhost:8000").rstrip("/")
+API_TOKEN = os.getenv("CLOUDPULSE_API_TOKEN", "").strip()
 PRESETS = {
     "Duplicate Charge (Angry)": {
         "customer_name": "Jordan Lee",
@@ -26,7 +29,16 @@ PRESETS = {
 
 
 def api_request(method, path, **kwargs):
-    response = requests.request(method, f"{API_URL}{path}", timeout=10, **kwargs)
+    headers = dict(kwargs.pop("headers", {}))
+    if API_TOKEN:
+        headers["Authorization"] = f"Bearer {API_TOKEN}"
+    response = requests.request(
+        method,
+        f"{API_URL}{path}",
+        headers=headers,
+        timeout=10,
+        **kwargs,
+    )
     response.raise_for_status()
     return response.json()
 
@@ -50,6 +62,11 @@ except requests.RequestException:
     health_error = (
         f"FastAPI is not reachable at {API_URL}. Start the backend to submit tickets "
         "and load the operations queue."
+    )
+if not API_TOKEN:
+    health_error = (
+        "CLOUDPULSE_API_TOKEN is not configured. Set it in the local .env file "
+        "and restart both services."
     )
 
 st.title("CloudPulse Support Triage")

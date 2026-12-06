@@ -173,7 +173,7 @@ def create_ticket(
     message: str,
     result: TriageResult,
 ) -> TicketResponse:
-    values = result.dict()
+    values = result.model_dump()
     values.update(
         customer_name=customer_name,
         customer_email=customer_email,
